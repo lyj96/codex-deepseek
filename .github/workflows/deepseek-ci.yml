@@ -433,7 +433,7 @@ jobs:
           cargo build --locked --target x86_64-pc-windows-msvc --bin codex-command-runner --bin codex-windows-sandbox-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-exec-server --lib --locked --target x86_64-pc-windows-msvc `
-            -E 'test(=fs_sandbox::tests::sandbox_exec_request_carries_helper_env) | test(=fs_sandbox::tests::sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd) | test(=fs_sandbox::tests::sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd)' `
+            -E 'test(=fs_sandbox::tests::sandbox_exec_request_carries_helper_env) | test(=fs_sandbox::tests::sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd) | test(=fs_sandbox::tests::sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd) | test(=fs_sandbox::tests::windows_helper_binds_executable_and_workspace_grants)' `
             --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-sandboxing --lib --locked --target x86_64-pc-windows-msvc windows_file_system_wrapper_materializes_inner_helper --retries 0 --no-tests fail
