@@ -217,6 +217,12 @@ jobs:
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all model_catalog_refresh_preserves_tools_and_history
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib provider
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib agent::control
+          CARGO_BUILD_JOBS=1 just test -p codex-core --lib guardian_refresh_reports_a_suspended_live_update --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-core --lib queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-hooks --lib mcp_failures_block_only_when_opted_in --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-hooks --lib failure_block_cannot_be_overridden_by_a_successful_hook --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::thread_inject_items --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::guardian_policy_tests --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib turn_timing --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all suite::guardian_sender_messages --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all suite::scenarios::guardian_sender_context --no-tests fail --retries 0
