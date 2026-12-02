@@ -353,12 +353,63 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     );
 
     let injected_value = serde_json::to_value(&injected_item)?;
-    let model_input: Vec<Value> = response_mock
+    let wire_model_input: Vec<Value> = response_mock
         .single_request()
         .input()
         .into_iter()
         .map(strip_response_item_ids_from_json)
         .collect();
+    if use_builtin_provider {
+        // Native OpenAI requests retain the host's durable transport metadata.
+        // Check the complete wire items against history before comparing content.
+        for original in [
+            serde_json::to_value(&injected_item)?,
+            serde_json::to_value(&injected_developer_item)?,
+            serde_json::to_value(&marker_shaped_developer_item)?,
+            named_tool_output.clone(),
+            serde_json::to_value(&agent_mail)?,
+        ] {
+            let persisted = resumed_history
+                .history
+                .iter()
+                .filter_map(|item| match item {
+                    RolloutItem::ResponseItem(envelope) => Some(strip_response_item_ids_from_json(
+                        serde_json::to_value(&envelope.item)
+                            .expect("persisted response item should serialize"),
+                    )),
+                    _ => None,
+                })
+                .filter(|item| responses::strip_metadata_from_json(item.clone()) == original)
+                .collect::<Vec<_>>();
+            assert_eq!(persisted.len(), 1);
+            let metadata = &persisted[0]["internal_chat_message_metadata_passthrough"];
+            assert!(
+                metadata["create_time"]
+                    .as_f64()
+                    .is_some_and(|seconds| seconds > 0.0)
+            );
+            assert!(
+                metadata["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn_id| !turn_id.is_empty())
+            );
+            let encoded = wire_model_input
+                .iter()
+                .filter(|item| responses::strip_metadata_from_json((*item).clone()) == original)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(encoded, persisted);
+        }
+    } else {
+        assert!(wire_model_input.iter().all(|item| {
+            item.get("internal_chat_message_metadata_passthrough")
+                .is_none()
+        }));
+    }
+    let model_input = wire_model_input
+        .into_iter()
+        .map(responses::strip_metadata_from_json)
+        .collect::<Vec<_>>();
     let native_agent_messages = model_input
         .iter()
         .filter(|item| item["type"] == "agent_message")
