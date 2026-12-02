@@ -64,9 +64,14 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     let response_mock = responses::mount_sse_once(&server, body).await;
 
     let codex_home = TempDir::new()?;
-    // Both Provider identities use this local mock and retain their own wire format.
+    let use_builtin_provider = provider_id == OPENAI_PROVIDER_ID;
+    // The shared builder defines a custom Provider; built-ins stay reserved.
     MockResponsesConfig::new(&server.uri())
-        .with_model_provider(provider_id)
+        .with_model_provider(if use_builtin_provider {
+            "mock_provider"
+        } else {
+            provider_id
+        })
         .with_provider_config("requires_openai_auth = false\nsupports_websockets = false")
         .enable_feature(Feature::Sqlite)
         .enable_feature(Feature::MultiAgentV2)
@@ -80,8 +85,32 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     )
     .await?;
 
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
+    let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
+    if use_builtin_provider {
+        // Select the real built-in through supported root overrides, never a reserved table.
+        let base_url = format!("openai_base_url=\"{}/v1\"", server.uri());
+        builder = builder
+            .with_args(&[
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                &base_url,
+                "-c",
+                "features.responses_websockets=false",
+                "-c",
+                "features.responses_websockets_v2=false",
+            ])
+            .with_env_overrides(&[
+                ("OPENAI_API_KEY", Some("injection-test-api-key")),
+                ("CODEX_API_KEY", None),
+                ("CODEX_ACCESS_TOKEN", None),
+                ("OPENAI_BASE_URL", None),
+                ("OPENAI_FEDERATION_RULE_ID", None),
+                ("OPENAI_IDENTITY_TOKEN_FILE", None),
+                ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+            ]);
+    }
+    let mut mcp = builder
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
