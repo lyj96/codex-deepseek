@@ -383,11 +383,15 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
                 .collect::<Vec<_>>();
             assert_eq!(persisted.len(), 1);
             let metadata = &persisted[0]["internal_chat_message_metadata_passthrough"];
-            assert!(
-                metadata["create_time"]
-                    .as_f64()
-                    .is_some_and(|seconds| seconds > 0.0)
-            );
+            if original["role"] == "assistant" {
+                assert!(metadata.get("create_time").is_none());
+            } else {
+                assert!(
+                    metadata["create_time"]
+                        .as_f64()
+                        .is_some_and(|seconds| seconds > 0.0)
+                );
+            }
             assert!(
                 metadata["turn_id"]
                     .as_str()
