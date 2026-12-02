@@ -4,6 +4,8 @@ use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use codex_app_server_protocol::AdditionalContextEntry;
 use codex_app_server_protocol::AdditionalContextKind;
+use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::RequestId;
@@ -85,34 +87,40 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     )
     .await?;
 
-    let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
-    if use_builtin_provider {
-        // Select the real built-in through supported root overrides, never a reserved table.
-        let base_url = format!("openai_base_url=\"{}/v1\"", server.uri());
-        builder = builder
-            .with_args(&[
-                "-c",
-                "model_provider=\"openai\"",
-                "-c",
-                &base_url,
-                "-c",
-                "features.responses_websockets=false",
-                "-c",
-                "features.responses_websockets_v2=false",
-            ])
-            .with_env_overrides(&[
-                ("OPENAI_API_KEY", Some("injection-test-api-key")),
-                ("CODEX_API_KEY", None),
-                ("CODEX_ACCESS_TOKEN", None),
-                ("OPENAI_BASE_URL", None),
-                ("OPENAI_FEDERATION_RULE_ID", None),
-                ("OPENAI_IDENTITY_TOKEN_FILE", None),
-                ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
-            ]);
-    }
-    let mut mcp = builder
+    let app_server_builder = || {
+        let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
+        if use_builtin_provider {
+            // Select the real built-in through supported root overrides, never a reserved table.
+            let base_url = format!("openai_base_url=\"{}/v1\"", server.uri());
+            builder = builder
+                .with_args(&[
+                    "-c",
+                    "model_provider=\"openai\"",
+                    "-c",
+                    &base_url,
+                    "-c",
+                    "features.responses_websockets=false",
+                    "-c",
+                    "features.responses_websockets_v2=false",
+                ])
+                .with_env_overrides(&[
+                    ("OPENAI_API_KEY", Some("injection-test-api-key")),
+                    ("CODEX_API_KEY", None),
+                    ("CODEX_ACCESS_TOKEN", None),
+                    ("OPENAI_BASE_URL", None),
+                    ("OPENAI_FEDERATION_RULE_ID", None),
+                    ("OPENAI_IDENTITY_TOKEN_FILE", None),
+                    ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+                ]);
+        }
+        builder
+    };
+    let mut mcp = app_server_builder()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
+    if use_builtin_provider {
+        assert_mock_openai_transport(&mut mcp, &server.uri()).await?;
+    }
 
     let thread_req = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
@@ -240,10 +248,12 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     );
 
     assert!(mcp.shutdown_gracefully().await?.success());
-    mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
+    mcp = app_server_builder()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
+    if use_builtin_provider {
+        assert_mock_openai_transport(&mut mcp, &server.uri()).await?;
+    }
     let resume_req = mcp
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread.id.clone(),
@@ -487,6 +497,30 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
             && turn.items.contains(&item_completed.item)
     }));
 
+    Ok(())
+}
+
+async fn assert_mock_openai_transport(mcp: &mut TestAppServer, server_uri: &str) -> Result<()> {
+    let request = mcp
+        .send_config_read_request(ConfigReadParams {
+            include_layers: false,
+            cwd: None,
+        })
+        .await?;
+    let response: ConfigReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+    assert_eq!(
+        response.config.model_provider.as_deref(),
+        Some(OPENAI_PROVIDER_ID)
+    );
+    assert_eq!(
+        response.config.additional.get("openai_base_url"),
+        Some(&json!(format!("{server_uri}/v1"))),
+        "both app-server processes must use the loopback model endpoint before starting a turn"
+    );
+    let features = &response.config.additional["features"];
+    assert_eq!(features["responses_websockets"], false);
+    assert_eq!(features["responses_websockets_v2"], false);
     Ok(())
 }
 
