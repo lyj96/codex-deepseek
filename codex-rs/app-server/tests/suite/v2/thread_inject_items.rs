@@ -24,6 +24,7 @@ use codex_app_server_protocol::TurnToolOutput;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_core::RolloutRecorder;
 use codex_features::Feature;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -45,11 +46,14 @@ use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[test_case(ThreadHistoryMode::Legacy, OPENAI_PROVIDER_ID; "legacy_openai")]
+#[test_case(ThreadHistoryMode::Paginated, OPENAI_PROVIDER_ID; "paginated_openai")]
+#[test_case(ThreadHistoryMode::Legacy, "mock_provider"; "legacy_custom")]
+#[test_case(ThreadHistoryMode::Paginated, "mock_provider"; "paginated_custom")]
 #[tokio::test]
 async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     history_mode: ThreadHistoryMode,
+    provider_id: &str,
 ) -> Result<()> {
     let server = responses::start_mock_server().await;
     let body = responses::sse(vec![
@@ -60,7 +64,10 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     let response_mock = responses::mount_sse_once(&server, body).await;
 
     let codex_home = TempDir::new()?;
+    // Both Provider identities use this local mock and retain their own wire format.
     MockResponsesConfig::new(&server.uri())
+        .with_model_provider(provider_id)
+        .with_provider_config("requires_openai_auth = false\nsupports_websockets = false")
         .enable_feature(Feature::Sqlite)
         .enable_feature(Feature::MultiAgentV2)
         .disable_feature(Feature::WakeOnAgentMessages)
@@ -69,7 +76,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .write(codex_home.path())?;
     let state_db = StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
-        "mock_provider".into(),
+        provider_id.into(),
     )
     .await?;
 
@@ -313,14 +320,32 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .into_iter()
         .map(strip_response_item_ids_from_json)
         .collect();
-    assert_eq!(
-        model_input
-            .iter()
-            .filter(|item| item["type"] == "agent_message")
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec![serde_json::to_value(&agent_mail)?],
-    );
+    let native_agent_messages = model_input
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .cloned()
+        .collect::<Vec<_>>();
+    if provider_id == OPENAI_PROVIDER_ID {
+        assert_eq!(
+            native_agent_messages,
+            vec![serde_json::to_value(&agent_mail)?]
+        );
+    } else {
+        assert_eq!(native_agent_messages, Vec::<Value>::new());
+        let plaintext_mail = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "The report is ready."}],
+        });
+        assert_eq!(
+            model_input
+                .iter()
+                .filter(|item| item["content"] == plaintext_mail["content"])
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![plaintext_mail],
+        );
+    }
     assert!(
         model_input
             .iter()
