@@ -9,12 +9,19 @@ use anyhow::Context;
 use anyhow::Result;
 use app_test_support::DEFAULT_APP_SERVER_TEST_ARGS;
 use app_test_support::create_final_assistant_message_sse_response;
+use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::InitializeCapabilities;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_transport::daemon_recovery;
 use codex_app_server_transport::daemon_recovery_file_path;
+use codex_core::RolloutRecorder;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
+use codex_rollout::InitialHistory;
+use codex_rollout::RolloutItem;
 use codex_uds::UnixStream;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
@@ -445,6 +452,258 @@ async fn managed_force_shutdown_exits_with_blocked_rollout_writer() -> Result<()
     Ok(())
 }
 
+#[test_case::test_case(OPENAI_PROVIDER_ID; "native_openai")]
+#[test_case::test_case("mock_provider"; "custom_provider")]
+#[tokio::test]
+async fn managed_restart_preserves_child_result_received_during_drain(
+    provider_id: &'static str,
+) -> Result<()> {
+    use core_test_support::responses;
+
+    let home = TempDir::new()?;
+    let (release_first, first_gate) = oneshot::channel();
+    let (release_second, second_gate) = oneshot::channel();
+    let (release_guard, guard_gate) = oneshot::channel();
+    let (mock, _completions) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    "spawn-child",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"task_name":"child","message":"Return the report","fork_turns":"none"}"#,
+                ),
+                responses::ev_completed("spawn-child"),
+            ]),
+        }],
+        vec![stream_chunk(
+            Some(first_gate),
+            "The child report is ready.",
+        )?],
+        vec![stream_chunk(
+            Some(second_gate),
+            "The child report is ready.",
+        )?],
+        vec![stream_chunk(Some(guard_gate), "Guard done")?],
+        vec![stream_chunk(/*gate*/ None, "Result received")?],
+        vec![stream_chunk(/*gate*/ None, "Resumed")?],
+    ])
+    .await;
+    create_config_toml(home.path(), mock.uri(), "never")?;
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        config_path,
+        format!(
+            "{config}\n[features]\nwake_on_agent_messages = true\ncode_mode = false\ncode_mode_only = false\n[features.multi_agent_v2]\nenabled = true\n"
+        ),
+    )?;
+    let socket = home.path().join("control/server.sock");
+    let native = provider_id == OPENAI_PROVIDER_ID;
+    let start_server = || {
+        let mut command = daemon_server_command(home.path(), &socket)?;
+        if native {
+            command
+                .args(["-c", "model_provider=\"openai\""])
+                .args(["-c", &format!("openai_base_url=\"{}/v1\"", mock.uri())])
+                .env("OPENAI_API_KEY", "daemon-recovery-test-api-key")
+                .env("OPENAI_BASE_URL", format!("{}/v1", mock.uri()));
+            for key in [
+                "CODEX_API_KEY",
+                "CODEX_ACCESS_TOKEN",
+                "OPENAI_FEDERATION_RULE_ID",
+                "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+            ] {
+                command.env_remove(key);
+            }
+        }
+        command
+            .spawn()
+            .context("start provider-specific daemon fixture")
+    };
+    let mut server = start_server()?;
+    let mut client = connect_default_daemon_client(&socket).await?;
+    assert_daemon_provider_transport(&mut client, provider_id, mock.uri()).await?;
+    let started = start_thread(&mut client, /*id*/ 2, json!({})).await?;
+    let rollout_path = started.thread.path.context("parent rollout path")?;
+    let parent = started.thread.id;
+    start_turn(&mut client, /*id*/ 3, &parent).await?;
+    wait_for_requests(&mock, /*count*/ 3).await?;
+    // Either the parent's continuation or the child can reach the mock first.
+    // Release only the parent, leaving the child's final result gated.
+    let requests = mock.requests().await;
+    let first: serde_json::Value = serde_json::from_slice(&requests[1])?;
+    let first_is_parent = first["input"]
+        .as_array()
+        .context("model input")?
+        .iter()
+        .any(|item| item["type"] == "function_call_output" && item["call_id"] == "spawn-child");
+    let (release_parent, release_child) = if first_is_parent {
+        (release_first, release_second)
+    } else {
+        (release_second, release_first)
+    };
+    release_parent.send(()).expect("parent response is waiting");
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let read = request(
+                &mut client,
+                /*id*/ 4,
+                "thread/read",
+                json!({"threadId":parent,"includeTurns":false}),
+            )
+            .await?;
+            if read["thread"]["status"]["type"] == "idle" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let loaded = request(&mut client, /*id*/ 5, "thread/loaded/list", json!({})).await?;
+    let child = loaded["data"]
+        .as_array()
+        .context("loaded threads")?
+        .iter()
+        .find(|id| **id != json!(parent))
+        .context("child thread")?
+        .clone();
+    let guard = start_thread(&mut client, /*id*/ 6, json!({}))
+        .await?
+        .thread
+        .id;
+    start_turn(&mut client, /*id*/ 7, &guard).await?;
+    wait_for_requests(&mock, /*count*/ 4).await?;
+    request_shutdown(&server, &socket).await?;
+    // Fence drain admission before the child finishes. The unrelated turn keeps
+    // the daemon alive, independently of turn-publication timing.
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            if let Err(error) = request(&mut client, /*id*/ 8, "thread/start", json!({})).await {
+                assert!(
+                    error.to_string().contains("Server is draining"),
+                    "{error:#}"
+                );
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    release_child.send(()).expect("child response is waiting");
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let read = request(
+                &mut client,
+                /*id*/ 9,
+                "thread/read",
+                json!({"threadId":child,"includeTurns":false}),
+            )
+            .await?;
+            if read["thread"]["status"]["type"] == "idle" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_still_running(&mut server, "guard turn must keep drain open").await;
+    release_guard.send(()).expect("guard response is waiting");
+    wait_success(&mut server).await?;
+
+    let expected_content = json!([{
+        "type": "input_text",
+        "text": "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/child\nPayload:\nThe child report is ready.",
+    }]);
+    let InitialHistory::Resumed(history) =
+        RolloutRecorder::get_rollout_history(&rollout_path).await?
+    else {
+        anyhow::bail!("expected durable parent history after daemon shutdown");
+    };
+    let durable_results: Vec<_> = history
+        .history
+        .iter()
+        .filter_map(|item| {
+            let RolloutItem::ResponseItem(envelope) = item else {
+                return None;
+            };
+            let item =
+                serde_json::to_value(&envelope.item).expect("serialize durable response item");
+            (item["type"] == "agent_message"
+                && item["author"] == "/root/child"
+                && item["recipient"] == "/root")
+                .then(|| item["content"].clone())
+        })
+        .collect();
+    assert_eq!(
+        durable_results,
+        vec![expected_content.clone()],
+        "child result must be durably saved before an actual restart"
+    );
+    let previous_requests = mock.requests().await.len();
+    let mut successor = start_server()?;
+    let mut client = connect_default_daemon_client(&socket).await?;
+    assert_daemon_provider_transport(&mut client, provider_id, mock.uri()).await?;
+    request(
+        &mut client,
+        /*id*/ 2,
+        "thread/resume",
+        json!({"threadId":parent,"excludeTurns":true}),
+    )
+    .await?;
+    start_turn(&mut client, /*id*/ 3, &parent).await?;
+    wait_for_requests(&mock, previous_requests + 1).await?;
+    let requests = mock.requests().await;
+    let resumed: serde_json::Value =
+        serde_json::from_slice(requests.last().context("resumed request")?)?;
+    let input = resumed["input"].as_array().context("resumed input")?;
+    let results: Vec<_> = if native {
+        input
+            .iter()
+            .filter(|item| item["type"] == "agent_message" && item["author"] == "/root/child")
+            .map(|item| {
+                assert_eq!(item["recipient"], "/root");
+                item["content"].clone()
+            })
+            .collect()
+    } else {
+        assert!(
+            input.iter().all(|item| item["type"] != "agent_message"),
+            "custom provider must not receive native Agent payloads"
+        );
+        let expected_wire = serde_json::to_value(ResponseItem::Message {
+            encrypted_content: None,
+            status: None,
+            id: None,
+            role: "user".into(),
+            content: vec![ContentItem::InputText {
+                text: expected_content[0]["text"]
+                    .as_str()
+                    .expect("expected child plaintext")
+                    .into(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        })?;
+        input
+            .iter()
+            .filter(|item| **item == expected_wire)
+            .map(|item| item["content"].clone())
+            .collect()
+    };
+    successor.kill().await?;
+    assert_eq!(
+        results,
+        vec![expected_content],
+        "child result must survive an actual restart"
+    );
+    Ok(())
+}
+
 async fn wait_success(server: &mut Child) -> Result<()> {
     anyhow::ensure!(
         timeout(Duration::from_secs(10), server.wait())
@@ -815,8 +1074,13 @@ pub(super) async fn connect_daemon_client(
 }
 
 pub(super) fn spawn_server(home: &Path, socket_path: &Path) -> Result<Child> {
+    Ok(daemon_server_command(home, socket_path)?.spawn()?)
+}
+
+fn daemon_server_command(home: &Path, socket_path: &Path) -> Result<Command> {
     let binary = codex_utils_cargo_bin::cargo_bin("codex-app-server")?;
-    Ok(Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(["--listen", &format!("unix://{}", socket_path.display())])
         .args(DEFAULT_APP_SERVER_TEST_ARGS)
         .env("CODEX_HOME", home)
@@ -834,8 +1098,8 @@ pub(super) fn spawn_server(home: &Path, socket_path: &Path) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?)
+        .kill_on_drop(true);
+    Ok(command)
 }
 
 #[cfg(unix)]
@@ -930,4 +1194,29 @@ pub(super) async fn request(
     })
     .await
     .context("timed out waiting for app-server response")?
+}
+
+async fn assert_daemon_provider_transport(
+    client: &mut WebSocketStream<UnixStream>,
+    provider_id: &str,
+    server_uri: &str,
+) -> Result<()> {
+    let response: ConfigReadResponse = serde_json::from_value(
+        request(
+            client,
+            /*id*/ 100,
+            "config/read",
+            json!({"includeLayers": false}),
+        )
+        .await?,
+    )?;
+    assert_eq!(response.config.model_provider.as_deref(), Some(provider_id));
+    if provider_id == OPENAI_PROVIDER_ID {
+        assert_eq!(
+            response.config.additional.get("openai_base_url"),
+            Some(&json!(format!("{server_uri}/v1"))),
+            "both daemon processes must select the loopback OpenAI transport before thread work"
+        );
+    }
+    Ok(())
 }

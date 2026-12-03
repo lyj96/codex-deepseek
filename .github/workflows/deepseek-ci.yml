@@ -191,6 +191,8 @@ jobs:
       - name: Test external provider routing
         working-directory: codex-rs
         run: |
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::thread_inject_items --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::guardian_v2::policy:: --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-sandboxing --lib launch::helper_permissions_ --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-cli --bin codex provider_cmd::tests
           CARGO_BUILD_JOBS=1 just test -p codex-app-server-protocol --lib schema_fixtures_tests --no-tests fail --retries 0
@@ -217,6 +219,10 @@ jobs:
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all model_catalog_refresh_preserves_tools_and_history
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib provider
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib agent::control
+          CARGO_BUILD_JOBS=1 just test -p codex-core --lib guardian_refresh_reports_a_suspended_live_update --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-core --lib queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-hooks --lib mcp_failures_block_only_when_opted_in --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-hooks --lib failure_block_cannot_be_overridden_by_a_successful_hook --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --lib turn_timing --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all suite::guardian_sender_messages --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-core --test all suite::scenarios::guardian_sender_context --no-tests fail --retries 0
@@ -406,9 +412,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $log = Join-Path $env:RUNNER_TEMP 'tui-provider-shutdown.log'
-          just test -p codex-tui --lib --locked --target x86_64-pc-windows-msvc `
+          python ../.github/scripts/capture-native-command.py $log just test -p codex-tui --lib --locked --target x86_64-pc-windows-msvc `
             -E 'test(=app_server_session::provider_selection_tests::required_provider_overrides_oss_history_selection) | test(=app_server_session::provider_selection_tests::starts_and_forks_use_server_provider_unless_explicitly_selected)' `
-            --test-threads 1 --retries 0 --success-output final --no-tests fail 2>&1 | Tee-Object -FilePath $log
+            --test-threads 1 --retries 0 --success-output final --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Select-String -LiteralPath $log -Pattern '^\s*LEAK\s|\b[1-9][0-9]* leaky\b' -Quiet) {
             throw 'Provider shutdown still leaves a leaked process or handle'
@@ -427,7 +433,7 @@ jobs:
           cargo build --locked --target x86_64-pc-windows-msvc --bin codex-command-runner --bin codex-windows-sandbox-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-exec-server --lib --locked --target x86_64-pc-windows-msvc `
-            -E 'test(=fs_sandbox::tests::sandbox_exec_request_carries_helper_env) | test(=fs_sandbox::tests::sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd) | test(=fs_sandbox::tests::sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd)' `
+            -E 'test(=fs_sandbox::tests::sandbox_exec_request_carries_helper_env) | test(=fs_sandbox::tests::sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd) | test(=fs_sandbox::tests::sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd) | test(=fs_sandbox::tests::windows_helper_binds_executable_and_workspace_grants)' `
             --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-sandboxing --lib --locked --target x86_64-pc-windows-msvc windows_file_system_wrapper_materializes_inner_helper --retries 0 --no-tests fail

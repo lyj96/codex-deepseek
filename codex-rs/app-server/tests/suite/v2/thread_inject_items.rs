@@ -4,6 +4,8 @@ use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use codex_app_server_protocol::AdditionalContextEntry;
 use codex_app_server_protocol::AdditionalContextKind;
+use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::RequestId;
@@ -24,6 +26,7 @@ use codex_app_server_protocol::TurnToolOutput;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_core::RolloutRecorder;
 use codex_features::Feature;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -45,11 +48,14 @@ use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[test_case(ThreadHistoryMode::Legacy, OPENAI_PROVIDER_ID; "legacy_openai")]
+#[test_case(ThreadHistoryMode::Paginated, OPENAI_PROVIDER_ID; "paginated_openai")]
+#[test_case(ThreadHistoryMode::Legacy, "mock_provider"; "legacy_custom")]
+#[test_case(ThreadHistoryMode::Paginated, "mock_provider"; "paginated_custom")]
 #[tokio::test]
 async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     history_mode: ThreadHistoryMode,
+    provider_id: &str,
 ) -> Result<()> {
     let server = responses::start_mock_server().await;
     let body = responses::sse(vec![
@@ -60,21 +66,61 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     let response_mock = responses::mount_sse_once(&server, body).await;
 
     let codex_home = TempDir::new()?;
+    let use_builtin_provider = provider_id == OPENAI_PROVIDER_ID;
+    // The shared builder defines a custom Provider; built-ins stay reserved.
     MockResponsesConfig::new(&server.uri())
+        .with_model_provider(if use_builtin_provider {
+            "mock_provider"
+        } else {
+            provider_id
+        })
+        .with_provider_config("requires_openai_auth = false\nsupports_websockets = false")
         .enable_feature(Feature::Sqlite)
+        .enable_feature(Feature::MultiAgentV2)
+        .disable_feature(Feature::WakeOnAgentMessages)
         .enable_feature(Feature::RetainClientDeveloperMessages)
         .with_extra_config("[memories]\ndisable_on_external_context = true")
         .write(codex_home.path())?;
     let state_db = StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
-        "mock_provider".into(),
+        provider_id.into(),
     )
     .await?;
 
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
+    let app_server_builder = || {
+        let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
+        if use_builtin_provider {
+            // Select the real built-in through supported root overrides, never a reserved table.
+            let base_url = format!("openai_base_url=\"{}/v1\"", server.uri());
+            builder = builder
+                .with_args(&[
+                    "-c",
+                    "model_provider=\"openai\"",
+                    "-c",
+                    &base_url,
+                    "-c",
+                    "features.responses_websockets=false",
+                    "-c",
+                    "features.responses_websockets_v2=false",
+                ])
+                .with_env_overrides(&[
+                    ("OPENAI_API_KEY", Some("injection-test-api-key")),
+                    ("CODEX_API_KEY", None),
+                    ("CODEX_ACCESS_TOKEN", None),
+                    ("OPENAI_BASE_URL", None),
+                    ("OPENAI_FEDERATION_RULE_ID", None),
+                    ("OPENAI_IDENTITY_TOKEN_FILE", None),
+                    ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+                ]);
+        }
+        builder
+    };
+    let mut mcp = app_server_builder()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
+    if use_builtin_provider {
+        assert_mock_openai_transport(&mut mcp, &server.uri()).await?;
+    }
 
     let thread_req = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
@@ -128,12 +174,27 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
             items: vec![
                 serde_json::to_value(&injected_item)?,
                 json!({"item": injected_developer_item, "retention": "default"}),
-                json!({"item": marker_shaped_developer_item, "retention": "always"}),
-                json!({"item": named_tool_output, "retention": "always"}),
+                json!({"item": marker_shaped_developer_item, "retention": "alwaysInThread"}),
+                json!({"item": named_tool_output, "retention": "alwaysInChildren"}),
             ],
         })
         .await?;
     let _response: ThreadInjectItemsResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(inject_req)).await??;
+    // A standalone plaintext batch must retain the root's persisted injection path.
+    let agent_mail: ResponseItem = serde_json::from_value(json!({
+        "type": "agent_message",
+        "author": "/root/worker",
+        "recipient": "/root",
+        "content": [{"type": "input_text", "text": "The report is ready."}],
+    }))?;
+    let inject_req = mcp
+        .send_thread_inject_items_request(ThreadInjectItemsParams {
+            thread_id: thread.id.clone(),
+            items: vec![serde_json::to_value(&agent_mail)?],
+        })
+        .await?;
+    let _: ThreadInjectItemsResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(inject_req)).await??;
     assert!(response_mock.requests().is_empty());
 
@@ -172,6 +233,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
                 || item == &injected_developer_item
                 || item == &marker_shaped_developer_item
                 || item == &named_tool_item
+                || item == &agent_mail
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -180,9 +242,26 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
             (injected_item.clone(), false, None),
             (injected_developer_item.clone(), false, Some(false)),
             (marker_shaped_developer_item.clone(), false, Some(true)),
-            (named_tool_item, false, Some(true)),
+            (named_tool_item, false, Some(false)),
+            (agent_mail.clone(), false, None),
         ]
     );
+
+    assert!(mcp.shutdown_gracefully().await?.success());
+    mcp = app_server_builder()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    if use_builtin_provider {
+        assert_mock_openai_transport(&mut mcp, &server.uri()).await?;
+    }
+    let resume_req = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_req)).await??;
 
     let application_context_text = "Application developer context";
     let untrusted_context_text = "Untrusted client context";
@@ -274,12 +353,93 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     );
 
     let injected_value = serde_json::to_value(&injected_item)?;
-    let model_input: Vec<Value> = response_mock
+    let wire_model_input: Vec<Value> = response_mock
         .single_request()
         .input()
         .into_iter()
         .map(strip_response_item_ids_from_json)
         .collect();
+    if use_builtin_provider {
+        // Native OpenAI requests retain the host's durable transport metadata.
+        // Check the complete wire items against history before comparing content.
+        for original in [
+            serde_json::to_value(&injected_item)?,
+            serde_json::to_value(&injected_developer_item)?,
+            serde_json::to_value(&marker_shaped_developer_item)?,
+            named_tool_output.clone(),
+            serde_json::to_value(&agent_mail)?,
+        ] {
+            let persisted = resumed_history
+                .history
+                .iter()
+                .filter_map(|item| match item {
+                    RolloutItem::ResponseItem(envelope) => Some(strip_response_item_ids_from_json(
+                        serde_json::to_value(&envelope.item)
+                            .expect("persisted response item should serialize"),
+                    )),
+                    _ => None,
+                })
+                .filter(|item| responses::strip_metadata_from_json(item.clone()) == original)
+                .collect::<Vec<_>>();
+            assert_eq!(persisted.len(), 1);
+            let metadata = &persisted[0]["internal_chat_message_metadata_passthrough"];
+            if original["role"] == "assistant" {
+                assert!(metadata.get("create_time").is_none());
+            } else {
+                assert!(
+                    metadata["create_time"]
+                        .as_f64()
+                        .is_some_and(|seconds| seconds > 0.0)
+                );
+            }
+            assert!(
+                metadata["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn_id| !turn_id.is_empty())
+            );
+            let encoded = wire_model_input
+                .iter()
+                .filter(|item| responses::strip_metadata_from_json((*item).clone()) == original)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(encoded, persisted);
+        }
+    } else {
+        assert!(wire_model_input.iter().all(|item| {
+            item.get("internal_chat_message_metadata_passthrough")
+                .is_none()
+        }));
+    }
+    let model_input = wire_model_input
+        .into_iter()
+        .map(responses::strip_metadata_from_json)
+        .collect::<Vec<_>>();
+    let native_agent_messages = model_input
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .cloned()
+        .collect::<Vec<_>>();
+    if provider_id == OPENAI_PROVIDER_ID {
+        assert_eq!(
+            native_agent_messages,
+            vec![serde_json::to_value(&agent_mail)?]
+        );
+    } else {
+        assert_eq!(native_agent_messages, Vec::<Value>::new());
+        let plaintext_mail = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "The report is ready."}],
+        });
+        assert_eq!(
+            model_input
+                .iter()
+                .filter(|item| item["content"] == plaintext_mail["content"])
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![plaintext_mail],
+        );
+    }
     assert!(
         model_input
             .iter()
@@ -392,6 +552,30 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
             && turn.items.contains(&item_completed.item)
     }));
 
+    Ok(())
+}
+
+async fn assert_mock_openai_transport(mcp: &mut TestAppServer, server_uri: &str) -> Result<()> {
+    let request = mcp
+        .send_config_read_request(ConfigReadParams {
+            include_layers: false,
+            cwd: None,
+        })
+        .await?;
+    let response: ConfigReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+    assert_eq!(
+        response.config.model_provider.as_deref(),
+        Some(OPENAI_PROVIDER_ID)
+    );
+    assert_eq!(
+        response.config.additional.get("openai_base_url"),
+        Some(&json!(format!("{server_uri}/v1"))),
+        "both app-server processes must use the loopback model endpoint before starting a turn"
+    );
+    let features = &response.config.additional["features"];
+    assert_eq!(features["responses_websockets"], false);
+    assert_eq!(features["responses_websockets_v2"], false);
     Ok(())
 }
 
@@ -639,7 +823,6 @@ async fn thread_inject_items_adds_raw_response_items_after_a_turn() -> Result<()
         Some(serde_json::from_value(json!({
             "history_sequence": 5,
             "sampled_through_sequence": 3,
-            "model_search_state": "unused",
         }))?)
     );
 
@@ -782,45 +965,5 @@ async fn turn_tool_output_retention_preserves_sender_metadata() -> Result<()> {
         sender_messages.receiver_message_id,
         envelope.item.id().unwrap().to_string()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn guardian_review_returns_the_injected_call_id_when_policy_skips_review() -> Result<()> {
-    let server = responses::start_mock_server().await;
-    let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
-    let rules = codex_home.path().join("rules");
-    std::fs::create_dir_all(&rules)?;
-    std::fs::write(
-        rules.join("default.rules"),
-        r#"prefix_rule(pattern=["git", "init", "guardian-skipped"], decision="allow")"#,
-    )?;
-    let mut app = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
-        .await?;
-    let start = app
-        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
-        .await?;
-    let ThreadStartResponse { thread, .. } = app.read_response(start).await?;
-    let inject = app
-        .send_thread_inject_items_request(ThreadInjectItemsParams {
-            thread_id: thread.id.clone(),
-            items: vec![json!({
-                "type": "function_call", "name": "exec_command", "call_id": "recorded",
-                "arguments": r#"{"cmd":"git init guardian-skipped"}"#,
-            })],
-        })
-        .await?;
-    let _: ThreadInjectItemsResponse = app.read_response(inject).await?;
-    let review = app
-        .send_raw_request(
-            "thread/guardianReview",
-            Some(json!({"threadId": thread.id})),
-        )
-        .await?;
-    let response: Value = app.read_response(review).await?;
-    assert_eq!(response, json!({"callId":"recorded", "assessment":null}));
     Ok(())
 }

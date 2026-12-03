@@ -718,7 +718,7 @@ mod tests {
     fn windows_helper_binds_executable_and_workspace_grants() {
         const CHILD: &str = "CODEX_TEST_WINDOWS_HELPER_GRANTS_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // Preparing the token wrapper persists capability SIDs under CODEX_HOME.
+            // Preparing the elevated wrapper persists account data under CODEX_HOME.
             let home = tempfile::tempdir().expect("isolated Codex home");
             let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
@@ -737,6 +737,7 @@ mod tests {
             return;
         }
 
+        let _accounts = prepare_windows_sandbox_test();
         let workspace = tempfile::tempdir().expect("workspace");
         let other = tempfile::tempdir().expect("other workspace");
         let roots = [workspace.path(), other.path()].map(|path| {
@@ -786,10 +787,24 @@ mod tests {
                     codex_file_system::WindowsSandboxSelection::RestrictedToken,
                 ..sandbox_context_with_cwd(&policy, PathUri::from_abs_path(policy_cwd))
             };
+            let error = runner
+                .sandbox_command(&sandbox)
+                .expect_err("legacy Windows sandbox must stay disabled");
+            assert!(
+                error
+                    .message
+                    .contains("legacy Windows sandbox backend cannot enforce deletion isolation")
+            );
+            let sandbox = crate::FileSystemSandboxContext {
+                windows_sandbox_selection: codex_file_system::WindowsSandboxSelection::Elevated,
+                ..sandbox
+            };
             let request = runner
                 .sandbox_command(&sandbox)
                 .expect("prepare Windows helper");
             let args = &request.command;
+            assert_eq!(request.sandbox, codex_sandboxing::SandboxType::None);
+            assert_eq!(args[1], "--run-as-windows-sandbox");
             assert_eq!(
                 args.windows(2)
                     .filter(|pair| pair[0] == "--workspace-root")
