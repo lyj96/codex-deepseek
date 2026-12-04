@@ -123,7 +123,7 @@ fn external_agent_tools_are_routed_as_redacted_plaintext() {
     ] {
         let call = ToolCall {
             tool_name: ToolName::plain(tool_name),
-            call_id: "call-plaintext".to_string(),
+            call_id: "call-plaintext".into(),
             payload: ToolPayload::Function {
                 arguments: json!({"message": "secret message"}).to_string(),
             },
