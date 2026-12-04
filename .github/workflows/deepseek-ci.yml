@@ -279,6 +279,7 @@ jobs:
       - name: Test stable TUI question and daemon compatibility fixes
         working-directory: codex-rs
         run: |
+          CARGO_BUILD_JOBS=1 just test -p codex-tui --lib provider --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib bottom_pane::async_questions
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib daemon_startup_tests
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib daybreak_refusal_offers_enable_for_the_next_turn

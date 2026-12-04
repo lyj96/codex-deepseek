@@ -48,13 +48,16 @@ use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(ThreadHistoryMode::Legacy, OPENAI_PROVIDER_ID; "legacy_openai")]
-#[test_case(ThreadHistoryMode::Paginated, OPENAI_PROVIDER_ID; "paginated_openai")]
-#[test_case(ThreadHistoryMode::Legacy, "mock_provider"; "legacy_custom")]
-#[test_case(ThreadHistoryMode::Paginated, "mock_provider"; "paginated_custom")]
+#[test_case(ThreadHistoryMode::Legacy, false, OPENAI_PROVIDER_ID; "legacy_openai")]
+#[test_case(ThreadHistoryMode::Paginated, false, OPENAI_PROVIDER_ID; "paginated_openai")]
+#[test_case(ThreadHistoryMode::Paginated, true, OPENAI_PROVIDER_ID; "paginated_wake_openai")]
+#[test_case(ThreadHistoryMode::Legacy, false, "mock_provider"; "legacy_custom")]
+#[test_case(ThreadHistoryMode::Paginated, false, "mock_provider"; "paginated_custom")]
+#[test_case(ThreadHistoryMode::Paginated, true, "mock_provider"; "paginated_wake_custom")]
 #[tokio::test]
 async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     history_mode: ThreadHistoryMode,
+    wake_on_agent_messages: bool,
     provider_id: &str,
 ) -> Result<()> {
     let server = responses::start_mock_server().await;
@@ -63,12 +66,13 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         responses::ev_assistant_message("msg-1", "Done"),
         responses::ev_completed("resp-1"),
     ]);
-    let response_mock = responses::mount_sse_once(&server, body).await;
+    let expected_requests = if wake_on_agent_messages { 2 } else { 1 };
+    let response_mock = responses::mount_sse_sequence(&server, vec![body; expected_requests]).await;
 
     let codex_home = TempDir::new()?;
     let use_builtin_provider = provider_id == OPENAI_PROVIDER_ID;
     // The shared builder defines a custom Provider; built-ins stay reserved.
-    MockResponsesConfig::new(&server.uri())
+    let config = MockResponsesConfig::new(&server.uri())
         .with_model_provider(if use_builtin_provider {
             "mock_provider"
         } else {
@@ -77,10 +81,14 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .with_provider_config("requires_openai_auth = false\nsupports_websockets = false")
         .enable_feature(Feature::Sqlite)
         .enable_feature(Feature::MultiAgentV2)
-        .disable_feature(Feature::WakeOnAgentMessages)
         .enable_feature(Feature::RetainClientDeveloperMessages)
-        .with_extra_config("[memories]\ndisable_on_external_context = true")
-        .write(codex_home.path())?;
+        .with_extra_config("[memories]\ndisable_on_external_context = true");
+    if wake_on_agent_messages {
+        config.enable_feature(Feature::WakeOnAgentMessages)
+    } else {
+        config.disable_feature(Feature::WakeOnAgentMessages)
+    }
+    .write(codex_home.path())?;
     let state_db = StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
         provider_id.into(),
@@ -181,6 +189,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .await?;
     let _response: ThreadInjectItemsResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(inject_req)).await??;
+    assert!(response_mock.requests().is_empty());
     // A standalone plaintext batch must retain the root's persisted injection path.
     let agent_mail: ResponseItem = serde_json::from_value(json!({
         "type": "agent_message",
@@ -196,7 +205,24 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .await?;
     let _: ThreadInjectItemsResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(inject_req)).await??;
-    assert!(response_mock.requests().is_empty());
+    if wake_on_agent_messages {
+        timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_notification_message("turn/completed"),
+        )
+        .await??;
+        assert_eq!(
+            response_mock
+                .single_request()
+                .inputs_of_type("agent_message")
+                .into_iter()
+                .map(strip_response_item_ids_from_json)
+                .collect::<Vec<_>>(),
+            vec![serde_json::to_value(&agent_mail)?],
+        );
+    } else {
+        assert!(response_mock.requests().is_empty());
+    }
 
     assert_eq!(
         state_db
@@ -353,8 +379,11 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     );
 
     let injected_value = serde_json::to_value(&injected_item)?;
-    let wire_model_input: Vec<Value> = response_mock
-        .single_request()
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), expected_requests);
+    let wire_model_input: Vec<Value> = requests
+        .last()
+        .context("resumed request missing")?
         .input()
         .into_iter()
         .map(strip_response_item_ids_from_json)
@@ -545,7 +574,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .await?;
     let ThreadResumeResponse { thread, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_req)).await??;
-    assert_eq!(thread.turns.len(), 2);
+    assert_eq!(thread.turns.len(), expected_requests + 1);
     assert!(thread.turns.iter().any(|turn| {
         turn.id == turn_started.turn.id
             && turn.status == TurnStatus::Completed

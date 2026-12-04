@@ -165,19 +165,6 @@ impl AgentControl for LocalAgentControl {
                             "target agent is missing an agent_path".to_string(),
                         )
                     })?;
-                    // Cold-restored children still reload lazily on any message. Only
-                    // locally evicted recipients can retain mail without reloading.
-                    // Loaded recipients go straight to delivery, which rejects sends
-                    // racing an in-progress eviction when it acquires the residency pin.
-                    let _residency_pin = if mode == MessageDeliveryMode::TriggerTurn
-                        || (self.runtime.upgrade()?.get_thread(target).await.is_err()
-                            && self.runtime.registry.evicted_environments(target).is_none())
-                    {
-                        self.ensure_v2_agent_loaded(resume_config, target, /*parent*/ None)
-                            .await?
-                    } else {
-                        None
-                    };
                     if matches!(message, AgentMessage::Encrypted(_)) {
                         // Reading durable provider metadata must not reload an evicted child
                         // just to queue mail. Fail closed if the recipient cannot be inspected.
@@ -203,9 +190,24 @@ impl AgentControl for LocalAgentControl {
                         }
                     }
                     let communication = message.into_communication(author, receiver_path, mode);
+                    // Cold-restored children still reload lazily on any message. Only
+                    // locally evicted recipients can retain mail without reloading.
+                    // Loaded recipients go straight to delivery, which rejects sends
+                    // racing an in-progress eviction when it acquires the residency pin.
+                    let _residency_pin = if communication.trigger_turn
+                        || (self.runtime.upgrade()?.get_thread(target).await.is_err()
+                            && self.runtime.registry.evicted_environments(target).is_none())
+                    {
+                        self.ensure_v2_agent_loaded(resume_config, target, /*parent*/ None)
+                            .await?
+                    } else {
+                        None
+                    };
+                    if !communication.trigger_turn {
+                        start_options.parent_turn_id = None;
+                    }
                     let kind = match mode {
-                        MessageDeliveryMode::QueueOnly => {
-                            start_options.parent_turn_id = None;
+                        MessageDeliveryMode::QueueOnly | MessageDeliveryMode::WakeWorker => {
                             AgentCommunicationKind::Message
                         }
                         MessageDeliveryMode::TriggerTurn => AgentCommunicationKind::Followup,
@@ -265,7 +267,9 @@ impl AgentControl for LocalAgentControl {
                     self.interrupt_agent(target, Op::Interrupt).await?;
                     Ok(snapshot)
                 }
-                MultiAgentVersion::V2 => self.interrupt_spawned_agent(caller, target).await,
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
+                    self.interrupt_spawned_agent(caller, target, version).await
+                }
             }
         })
     }
