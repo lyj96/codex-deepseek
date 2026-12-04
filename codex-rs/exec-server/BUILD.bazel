@@ -55,6 +55,7 @@ rust_binary(
         "//codex-rs/http-client",
         "//codex-rs/sandboxing",
         "//codex-rs/test-binary-support",
+        "//codex-rs/utils/process",
         "//codex-rs/websocket-auth",
         "@crates//tokio",
         "@crates//tracing-subscriber",

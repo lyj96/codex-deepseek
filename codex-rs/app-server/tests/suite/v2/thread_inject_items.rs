@@ -205,24 +205,24 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
         .await?;
     let _: ThreadInjectItemsResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(inject_req)).await??;
-    if wake_on_agent_messages {
+    let wake_model_input = if wake_on_agent_messages {
         timeout(
             DEFAULT_READ_TIMEOUT,
             mcp.read_stream_until_notification_message("turn/completed"),
         )
         .await??;
-        assert_eq!(
+        Some(
             response_mock
                 .single_request()
-                .inputs_of_type("agent_message")
+                .input()
                 .into_iter()
                 .map(strip_response_item_ids_from_json)
                 .collect::<Vec<_>>(),
-            vec![serde_json::to_value(&agent_mail)?],
-        );
+        )
     } else {
         assert!(response_mock.requests().is_empty());
-    }
+        None
+    };
 
     assert_eq!(
         state_db
@@ -272,6 +272,69 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
             (agent_mail.clone(), false, None),
         ]
     );
+
+    if let Some(wake_model_input) = wake_model_input {
+        let native_agent_mail = wake_model_input
+            .iter()
+            .filter(|item| item["type"] == "agent_message")
+            .cloned()
+            .collect::<Vec<_>>();
+        if use_builtin_provider {
+            let persisted_agent_mail = resumed_history
+                .history
+                .iter()
+                .filter_map(|item| match item {
+                    RolloutItem::ResponseItem(envelope) => Some(strip_response_item_ids_from_json(
+                        serde_json::to_value(&envelope.item)
+                            .expect("persisted response item should serialize"),
+                    )),
+                    _ => None,
+                })
+                .filter(|item| {
+                    responses::strip_metadata_from_json(item.clone())
+                        == serde_json::to_value(&agent_mail).expect("agent mail should serialize")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(persisted_agent_mail.len(), 1);
+            let metadata = &persisted_agent_mail[0]["internal_chat_message_metadata_passthrough"];
+            assert!(
+                metadata["create_time"]
+                    .as_f64()
+                    .is_some_and(|seconds| seconds > 0.0)
+            );
+            assert!(
+                metadata["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn_id| !turn_id.is_empty())
+            );
+            assert_eq!(native_agent_mail, persisted_agent_mail);
+            assert_eq!(
+                native_agent_mail
+                    .into_iter()
+                    .map(responses::strip_metadata_from_json)
+                    .collect::<Vec<_>>(),
+                vec![serde_json::to_value(&agent_mail)?],
+            );
+        } else {
+            assert_eq!(native_agent_mail, Vec::<Value>::new());
+            assert!(wake_model_input.iter().all(|item| {
+                item.get("internal_chat_message_metadata_passthrough")
+                    .is_none()
+            }));
+            let plaintext_mail = json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "The report is ready."}],
+            });
+            assert_eq!(
+                wake_model_input
+                    .into_iter()
+                    .filter(|item| item["content"] == plaintext_mail["content"])
+                    .collect::<Vec<_>>(),
+                vec![plaintext_mail],
+            );
+        }
+    }
 
     assert!(mcp.shutdown_gracefully().await?.success());
     mcp = app_server_builder()
