@@ -3663,7 +3663,7 @@ async fn model_selection_popup_snapshot() {
     assert_chatwidget_snapshot!("model_selection_popup", popup);
 }
 
-fn install_test_external_model(
+pub(super) fn install_test_external_model(
     chat: &mut ChatWidget,
     provider_id: &str,
     provider_name: &str,

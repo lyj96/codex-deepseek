@@ -41,7 +41,18 @@ async fn check_session_selection(alternate_provider: bool) {
             preset.supported_reasoning_efforts.clear();
         }
         if alternate_provider {
+            super::popups_and_settings::install_test_external_model(
+                &mut chat,
+                "alternate",
+                "Alternate",
+                &preset.model,
+                &preset.model,
+            );
             chat.set_model_provider("alternate");
+            assert_eq!(
+                chat.config.provider_id_for_model(&preset.model),
+                "alternate"
+            );
             Arc::make_mut(&mut chat.model_catalog).set_models(vec![preset.clone()]);
             if picker == "default_only" {
                 let plan = collaboration_modes::plan_mask(&chat.model_catalog).expect("Plan mode");
