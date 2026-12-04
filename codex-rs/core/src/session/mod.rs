@@ -4985,8 +4985,13 @@ impl Session {
         communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
+        // Native pending mail retains its delivery kind even when a message wakes the worker.
         let mut response_item =
-            model_input_item_for_provider(communication, &config.model_provider_id);
+            if config.model_provider_id == codex_model_provider_info::OPENAI_PROVIDER_ID {
+                communication.to_model_input_item()
+            } else {
+                model_input_item_for_provider(communication, &config.model_provider_id)
+            };
         if let ResponseItem::AgentMessage {
             content,
             internal_chat_message_metadata_passthrough,
