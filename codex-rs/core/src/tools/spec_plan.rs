@@ -1803,10 +1803,7 @@ impl ToolExecutor<ToolInvocation> for PlaintextExternalAgentHandler {
         self.handler.search_info()
     }
 
-    fn handle<'a>(&'a self, mut invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, mut invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         // Native Code Mode already supplies plaintext. Retain its cell identity so
         // origin and lifecycle tracking still refer to the call that sent the message.
         if !matches!(
