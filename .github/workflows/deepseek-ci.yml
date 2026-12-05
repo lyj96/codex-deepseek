@@ -197,6 +197,7 @@ jobs:
           CARGO_BUILD_JOBS=1 just test -p codex-cli --bin codex provider_cmd::tests
           CARGO_BUILD_JOBS=1 just test -p codex-app-server-protocol --lib schema_fixtures_tests --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --lib config_manager:: --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --lib models_refresh_worker::tests --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::catalog_provider_admission --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::model_provider_enforcement --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server suite::v2::thread_settings_update
@@ -395,6 +396,8 @@ jobs:
           just test -p codex-app-server-transport --lib --locked --target x86_64-pc-windows-msvc daemon_recovery --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-uds --lib --locked --target x86_64-pc-windows-msvc --retries 0 --no-tests fail
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          just test -p codex-app-server --lib --locked --target x86_64-pc-windows-msvc models_refresh_worker::tests --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Windows Git ownership and Provider shutdown
         working-directory: codex-rs

@@ -935,6 +935,7 @@ impl MessageProcessor {
         if let Some(worker) = &self.turn_cost_worker {
             worker.shutdown();
         }
+        self.models_refresh_worker.shutdown_and_wait().await;
         self.thread_processor.drain_background_tasks().await;
     }
 

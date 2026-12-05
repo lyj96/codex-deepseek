@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codex_models_manager::manager::RefreshStrategy;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -12,12 +13,25 @@ const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(4 * 60 + 30);
 #[derive(Debug)]
 pub(crate) struct ModelsRefreshWorker {
     shutdown: CancellationToken,
-    _task: JoinHandle<()>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ModelsRefreshWorker {
     pub(crate) fn shutdown(&self) {
         self.shutdown.cancel();
+    }
+
+    /// Wait for the current refresh to finish after requesting shutdown.
+    ///
+    /// A refresh can still own config-loading subprocesses when cancellation is
+    /// requested. Retain the join handle until the worker and its future have
+    /// actually finished before the embedding app server acknowledges shutdown.
+    pub(crate) async fn shutdown_and_wait(&self) {
+        self.shutdown();
+        let mut task = self.task.lock().await;
+        if let Some(task) = task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -60,7 +74,7 @@ fn spawn_with_interval(
     });
     ModelsRefreshWorker {
         shutdown,
-        _task: task,
+        task: Mutex::new(Some(task)),
     }
 }
 

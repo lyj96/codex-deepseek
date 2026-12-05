@@ -431,3 +431,54 @@ async fn catalog_reload_recovers_original_project_after_startup_fallback() -> an
     );
     Ok(())
 }
+
+/// Explicit app-server shutdown must finish the refresh it already admitted.
+#[tokio::test]
+async fn shutdown_waits_for_in_flight_refresh_and_is_idempotent() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let endpoint = TestModelsEndpoint::new();
+    let config = Arc::new(
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .build()
+            .await?,
+    );
+    let manager = crate::config_manager::ConfigManager::without_managed_config_for_tests(
+        home.path().to_path_buf(),
+    );
+    let models: SharedModelsManager = Arc::new(OpenAiModelsManager::new(
+        home.path().to_path_buf(),
+        endpoint.clone(),
+        /*auth_manager*/ None,
+    ));
+    let auth = codex_login::AuthManager::shared_from_config(
+        config.as_ref(),
+        /*enable_codex_api_key_env*/ false,
+    )
+    .await?;
+    let catalog = Arc::new(ModelCatalog::new(
+        manager,
+        Some(config.cwd.to_path_buf()),
+        Arc::clone(&config),
+        test_thread_manager(&config, Some(models), auth),
+    ));
+    let worker = spawn_with_interval(&catalog, Duration::from_millis(/*millis*/ 10));
+    endpoint.wait_for_fetch_count(/*expected*/ 2).await;
+
+    let mut shutdown = Box::pin(worker.shutdown_and_wait());
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => panic!("shutdown returned while the model fetch was still owned"),
+        _ = tokio::task::yield_now() => {}
+    }
+    endpoint.release_second_fetch.notify_one();
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 1), shutdown)
+        .await
+        .expect("shutdown should finish when the in-flight refresh completes");
+    assert_eq!(endpoint.fetch_count.load(Ordering::SeqCst), 2);
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 1), worker.shutdown_and_wait())
+        .await
+        .expect("a repeated shutdown should not await the same join handle twice");
+    Ok(())
+}
