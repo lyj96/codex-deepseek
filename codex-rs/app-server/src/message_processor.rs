@@ -94,6 +94,7 @@ use codex_feedback::CodexFeedback;
 use codex_goal_extension::GoalService;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
+use codex_mcp::ParentMcpBindings;
 use codex_models_manager::manager::ModelCatalogSettings;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::ThreadId;
@@ -393,6 +394,7 @@ impl MessageProcessor {
                 thread_extensions(
                     config.as_ref(),
                     ThreadExtensionDependencies {
+                        thread_state_manager: thread_state_manager.clone(),
                         sample_responses: Arc::clone(&sample_responses),
                         event_sink: Arc::clone(&extension_event_sink),
                         auth_manager: auth_manager.clone(),
@@ -423,6 +425,12 @@ impl MessageProcessor {
                 /*external_time_provider*/ None,
             )
             .with_guardian_policy_loader(Arc::new(config_manager.clone()));
+            let manager = match rpc_transport {
+                AppServerRpcTransport::Stdio => {
+                    manager.with_parent_mcp_bindings(ParentMcpBindings::from_launcher())
+                }
+                AppServerRpcTransport::Websocket | AppServerRpcTransport::InProcess => manager,
+            };
             match code_mode_session_provider {
                 Some(provider) => manager.with_code_mode_session_provider(provider),
                 None => manager,
@@ -927,6 +935,7 @@ impl MessageProcessor {
         if let Some(worker) = &self.turn_cost_worker {
             worker.shutdown();
         }
+        self.models_refresh_worker.shutdown_and_wait().await;
         self.thread_processor.drain_background_tasks().await;
     }
 
@@ -2072,6 +2081,12 @@ impl MessageProcessor {
             }
             ClientRequest::GetAccountTokenUsage { params, .. } => {
                 self.account_processor.get_account_token_usage(params).await
+            }
+            ClientRequest::AccountVoiceSettingsRead { .. } => {
+                self.account_processor.read_voice_settings().await
+            }
+            ClientRequest::AccountVoiceSettingsWrite { params, .. } => {
+                self.account_processor.write_voice_settings(params).await
             }
             ClientRequest::GetWorkspaceMessages { .. } => {
                 self.account_processor.get_workspace_messages().await

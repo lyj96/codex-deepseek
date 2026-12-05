@@ -1,8 +1,8 @@
 {
   "approvedOn": "2026-10-29",
   "decision": "Standing user authorization: accept security risks inherited unchanged from official OpenAI Codex stable, continue real scans and wait for official fixes; no per-ID or per-release reauthorization.",
-  "baseVersion": "0.173.0",
-  "officialCommit": "fcff6f6317b59220fa4a928b10c8f75cc706960d",
-  "officialLockSha256": "c21a4090190f1c6f104374338d2d680066c66ef60e8aa5fdad395b441f71274d",
+  "baseVersion": "0.174.0",
+  "officialCommit": "2d42293d1d32079068f1e4ed8aa70fdbf146ec01",
+  "officialLockSha256": "cb9b7cac8bed0ce58befec281079723f6a2f270b985c42fdc8877f4a93071edd",
   "scope": "Exact package name, version, source and checksum matching a verified official-stable Cargo.lock. Fork-only risks and scanner execution failures remain blocking. Acceptance is not remediation."
 }

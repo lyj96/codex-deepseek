@@ -197,6 +197,7 @@ jobs:
           CARGO_BUILD_JOBS=1 just test -p codex-cli --bin codex provider_cmd::tests
           CARGO_BUILD_JOBS=1 just test -p codex-app-server-protocol --lib schema_fixtures_tests --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --lib config_manager:: --no-tests fail --retries 0
+          CARGO_BUILD_JOBS=1 just test -p codex-app-server --lib models_refresh_worker::tests --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::catalog_provider_admission --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server --test all suite::v2::model_provider_enforcement --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-app-server suite::v2::thread_settings_update
@@ -279,6 +280,7 @@ jobs:
       - name: Test stable TUI question and daemon compatibility fixes
         working-directory: codex-rs
         run: |
+          CARGO_BUILD_JOBS=1 just test -p codex-tui --lib provider --no-tests fail --retries 0
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib bottom_pane::async_questions
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib daemon_startup_tests
           CARGO_BUILD_JOBS=1 just test -p codex-tui --lib daybreak_refusal_offers_enable_for_the_next_turn
@@ -395,6 +397,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-uds --lib --locked --target x86_64-pc-windows-msvc --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          just test -p codex-app-server --lib --locked --target x86_64-pc-windows-msvc models_refresh_worker::tests --retries 0 --no-tests fail
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Windows Git ownership and Provider shutdown
         working-directory: codex-rs
         shell: pwsh
@@ -440,8 +444,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           just test -p codex-sandboxing --lib --locked --target x86_64-pc-windows-msvc launch::helper_permissions_ --retries 0 --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          just test -p codex-windows-sandbox --lib --locked --target x86_64-pc-windows-msvc -E 'test(=unified_exec::tests::elevated_capture_emits_output_and_preserves_descendant_after_normal_exit) | test(=unified_exec::tests::elevated_capture_cancellation_terminates_descendants_without_timeout) | test(=unified_exec::tests::elevated_tty_job_terminates_and_preserves_descendants)' --test-threads 1 --retries 0 --no-tests fail
+          $profileLog = Join-Path $env:RUNNER_TEMP 'sandbox-profile-cleanup.log'
+          python ../.github/scripts/capture-native-command.py $profileLog just test -p codex-windows-sandbox --lib --locked --target x86_64-pc-windows-msvc -E 'test(=unified_exec::tests::elevated_capture_emits_output_and_preserves_descendant_after_normal_exit) | test(=unified_exec::tests::elevated_capture_cancellation_terminates_descendants_without_timeout) | test(=unified_exec::tests::elevated_tty_job_terminates_and_preserves_descendants) | test(=uninstall_windows::principals::tests::profile_cleanup_preserves_account_until_profile_can_be_deleted)' --test-threads 1 --retries 0 --success-output final --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -LiteralPath $profileLog -SimpleMatch -Pattern 'skipping native profile cleanup test' -Quiet) {
+            throw 'The native profile cleanup regression must run with its disposable local user'
+          }
           just test -p codex-file-watcher --lib --locked --target x86_64-pc-windows-msvc `
             -E 'test(=tests::throttled_receiver_coalesces_within_interval) | test(=tests::debounced_receiver_coalesces_each_event_batch)' `
             --retries 0 --no-tests fail

@@ -83,6 +83,7 @@ async fn routed_creation_preserves_api_model_and_openai_history_boundary() -> an
                 agent_type: None,
                 model: Some("public-worker".into()),
                 reasoning_effort: None,
+                service_tier: None,
             },
             SpawnModelRoute::ExternalProvider,
             fork_turns_was_explicit,
@@ -126,6 +127,7 @@ async fn host_creation_retains_the_native_public_request() -> anyhow::Result<()>
             agent_type: None,
             model: None,
             reasoning_effort: None,
+            service_tier: None,
         },
     )
     .await?;
@@ -146,7 +148,7 @@ async fn routed_spawn_never_downgrades_openai_encoded_messages() -> anyhow::Resu
     let result = spawn(
         session,
         &step,
-        "opaque-parent-call",
+        &ToolCallId::from("opaque-parent-call"),
         ThreadSpawnRequest {
             task_name: "external_worker".into(),
             message: ThreadSpawnMessage::ProviderEncoded("opaque-parent-ciphertext".into()),
@@ -156,6 +158,7 @@ async fn routed_spawn_never_downgrades_openai_encoded_messages() -> anyhow::Resu
             agent_type: None,
             model: Some("public-worker".into()),
             reasoning_effort: None,
+            service_tier: None,
         },
     )
     .await;
